@@ -49,7 +49,7 @@ namespace WorkLog
     static class Core
     {
         public const int IntervalSec = 60;   // 記録間隔（秒）
-        public const string Version = "0.29.0";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
+        public const string Version = "0.29.1";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
         public static readonly bool Test = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WORKLOG_TEST"));
         public static readonly string Dir = Test ? Environment.GetEnvironmentVariable("WORKLOG_TEST")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkLog");
@@ -4714,6 +4714,12 @@ namespace WorkLog
         readonly TabPage aiPage = new TabPage("AIで直す"), afkPage = new TabPage("離席メモ"), taskPage = new TabPage("タスク"), reqPage = new TabPage("要望");
         readonly DataGridView taskGrid = new DataGridView();
         readonly Label taskInfo = new Label { AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(3, 6, 3, 3) };
+        // 処理中のバー（AI の提案・集計のあいだ動かす。止まって見えないように）
+        readonly ProgressBar taskBusy = new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30, Height = 10, Dock = DockStyle.Fill, Visible = false, Margin = new Padding(3, 2, 3, 2) };
+        int taskBusyCount, taskInfoVersion;
+        bool suggesting;
+        DateTime suggestStart;
+        readonly System.Windows.Forms.Timer suggestTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         bool taskLoading;
         readonly TextBox reqName = new TextBox { Dock = DockStyle.Fill, MaxLength = 50 };
         readonly ComboBox reqKind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
@@ -4919,7 +4925,8 @@ namespace WorkLog
             taskInfo.MaximumSize = new Size(0, 0);
             var suggestBtn = new Button { Text = "ログからタスクを提案（AI）…", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(6, 2, 6, 2), Margin = new Padding(3, 0, 3, 4) };
             suggestBtn.Click += (o, e) => SuggestTasks(suggestBtn);
-            Control[] rows = { title, titlesBtn, suggestBtn, taskGrid, taskInfo };
+            Control[] rows = { title, titlesBtn, suggestBtn, taskBusy, taskGrid, taskInfo };
+            suggestTimer.Tick += (o, e) => { if (suggesting) { taskInfo.ForeColor = Color.DimGray; taskInfo.Text = "AI が提案中… " + (int)(DateTime.Now - suggestStart).TotalSeconds + "秒"; } };
             foreach (Control c in rows)
             {
                 p.RowStyles.Add(c == taskGrid ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
@@ -4935,6 +4942,10 @@ namespace WorkLog
             b.Enabled = false;
             taskInfo.ForeColor = Color.DimGray;
             taskInfo.Text = "AI が提案中…";
+            suggesting = true;
+            suggestStart = DateTime.Now;
+            suggestTimer.Start();
+            Busy(true);
             var th = new Thread(() =>
             {
                 List<TaskItem> list = null;
@@ -4945,7 +4956,10 @@ namespace WorkLog
                 BeginInvoke((Action)(() =>
                 {
                     b.Enabled = true;
-                    if (error != null || list == null || list.Count == 0) { UpdateTaskInfo(); taskInfo.ForeColor = Color.Firebrick; taskInfo.Text = "提案できません: " + (error ?? "提案がありません"); return; }
+                    suggesting = false;
+                    suggestTimer.Stop();
+                    Busy(false);
+                    if (error != null || list == null || list.Count == 0) { taskInfo.ForeColor = Color.Firebrick; taskInfo.Text = "提案できません: " + (error ?? "提案がありません"); return; }
                     using (var f = new TaskSuggestForm(Icon, list))
                         if (f.ShowDialog(this) == DialogResult.OK) LoadTasks();
                     UpdateTaskInfo();
@@ -4994,48 +5008,78 @@ namespace WorkLog
             UpdateTaskInfo();
         }
 
+        void Busy(bool on)
+        {
+            taskBusyCount = Math.Max(0, taskBusyCount + (on ? 1 : -1));
+            taskBusy.Visible = taskBusyCount > 0;
+        }
+
         // 今日当てはまった時間（列「今日」）と、最近14日で最後に当てはまった日時（列「最近」mm/dd HH:mm）
+        // 14日分の記録を読むので、別のスレッドで数えて、終わったら表に入れる（そのあいだは処理中のバー）
         void UpdateTaskInfo()
         {
-            taskInfo.ForeColor = Color.DimGray;
-            try
+            int version = ++taskInfoVersion;
+            Busy(true);
+            var th = new Thread(() =>
             {
-                Settings s = Settings.Get();
-                List<TaskItem> tasks = Tasks.Load();
-                Dictionary<string, Tasks.TitleTask> map = Tasks.LoadMap();
                 var today = new Dictionary<string, int>();
                 var last = new Dictionary<string, DateTime>();
                 int none = 0;
-                for (int i = 0; i < 14; i++)
+                Dictionary<string, string> apps = null;
+                string error = null;
+                try
                 {
-                    List<Row> rows = Reporter.ReadActive(DateTime.Today.AddDays(-i).ToString("yyyy-MM-dd"), s);
-                    if (rows == null) continue;
-                    Tasks.Hints hints = Tasks.DayHints(DateTime.Today.AddDays(-i).ToString("yyyy-MM-dd"));
-                    foreach (Row r in rows)
+                    Settings s = Settings.Get();
+                    List<TaskItem> tasks = Tasks.Load();
+                    Dictionary<string, Tasks.TitleTask> map = Tasks.LoadMap();
+                    for (int i = 0; i < 14; i++)
                     {
-                        string t = Tasks.Resolve(map, tasks, r.Proc, r.Title, hints);
-                        if (t == null) { if (i == 0) none++; continue; }
-                        DateTime d;
-                        if (!last.TryGetValue(t, out d) || r.Time > d) last[t] = r.Time;
-                        if (i == 0) { int n; today.TryGetValue(t, out n); today[t] = n + 1; }
+                        List<Row> rows = Reporter.ReadActive(DateTime.Today.AddDays(-i).ToString("yyyy-MM-dd"), s);
+                        if (rows == null) continue;
+                        Tasks.Hints hints = Tasks.DayHints(DateTime.Today.AddDays(-i).ToString("yyyy-MM-dd"));
+                        foreach (Row r in rows)
+                        {
+                            string t = Tasks.Resolve(map, tasks, r.Proc, r.Title, hints);
+                            if (t == null) { if (i == 0) none++; continue; }
+                            DateTime d;
+                            if (!last.TryGetValue(t, out d) || r.Time > d) last[t] = r.Time;
+                            if (i == 0) { int n; today.TryGetValue(t, out n); today[t] = n + 1; }
+                        }
                     }
+                    apps = Tasks.AppTasks();
                 }
-                taskLoading = true;
-                foreach (DataGridViewRow row in taskGrid.Rows)
+                catch (Exception ex) { error = ex.Message; }
+                if (IsDisposed) return;
+                try
                 {
-                    if (row.IsNewRow) continue;
-                    string name = Convert.ToString(row.Cells[1].Value).Trim();
-                    int n;
-                    DateTime d;
-                    if (today.TryGetValue(name, out n)) GridSort.Set(row.Cells[3], DayStatus.Span(Reporter.Minutes(n)), n); else GridSort.Set(row.Cells[3], "", null);
-                    if (last.TryGetValue(name, out d)) GridSort.Set(row.Cells[4], d.ToString("MM/dd HH:mm"), d); else GridSort.Set(row.Cells[4], "", null);
+                    BeginInvoke((Action)(() =>
+                    {
+                        Busy(false);
+                        if (version != taskInfoVersion || suggesting) return;   // 新しい集計か AI の提案が動いている
+                        taskInfo.ForeColor = Color.DimGray;
+                        if (error != null) { taskInfo.Text = "集計できません: " + error; return; }
+                        taskLoading = true;
+                        try
+                        {
+                            foreach (DataGridViewRow row in taskGrid.Rows)
+                            {
+                                if (row.IsNewRow) continue;
+                                string name = Convert.ToString(row.Cells[1].Value).Trim();
+                                int n;
+                                DateTime d;
+                                if (today.TryGetValue(name, out n)) GridSort.Set(row.Cells[3], DayStatus.Span(Reporter.Minutes(n)), n); else GridSort.Set(row.Cells[3], "", null);
+                                if (last.TryGetValue(name, out d)) GridSort.Set(row.Cells[4], d.ToString("MM/dd HH:mm"), d); else GridSort.Set(row.Cells[4], "", null);
+                            }
+                        }
+                        finally { taskLoading = false; }
+                        taskInfo.Text = "今日 タスク外: " + DayStatus.Span(Reporter.Minutes(none)) +
+                            (apps != null && apps.Count > 0 ? "\r\n専用のアプリ: " + string.Join("、", apps.OrderBy(x => x.Key).Select(x => x.Key + " → " + x.Value)) : "");
+                    }));
                 }
-                taskLoading = false;
-                Dictionary<string, string> apps = Tasks.AppTasks();
-                taskInfo.Text = "今日 タスク外: " + DayStatus.Span(Reporter.Minutes(none)) +
-                    (apps.Count > 0 ? "\r\n専用のアプリ: " + string.Join("、", apps.OrderBy(x => x.Key).Select(x => x.Key + " → " + x.Value)) : "");
-            }
-            catch (Exception ex) { taskLoading = false; taskInfo.Text = "集計できません: " + ex.Message; }
+                catch (InvalidOperationException) { }
+            });
+            th.IsBackground = true;
+            th.Start();
         }
 
         // 右の欄のタブ「要望」: 名前・種類・内容を書いて、GitHub の Issue の作成画面を開く

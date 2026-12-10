@@ -116,6 +116,11 @@ jobs:
           $null = $p.Handle
           if (-not $p.WaitForExit(60000)) { throw '終わらない' }
           if ($p.ExitCode -ne 0) { throw "設定画面の画像を作れなかった（$($p.ExitCode)）" }
+          # Claude Code の入れ方の案内
+          $p = Start-Process WorkLogTray/WorkLog.exe -ArgumentList '--screenshot-install', (Join-Path $env:RUNNER_TEMP 'install.png') -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(60000)) { throw '終わらない' }
+          if ($p.ExitCode -ne 0) { throw "入れ方の画面の画像を作れなかった（$($p.ExitCode)）" }
           # 使用量の計測の画面
           $p = Start-Process WorkLogTray/WorkLog.exe -ArgumentList '--screenshot-usage', (Join-Path $env:RUNNER_TEMP 'usage.png') -PassThru
           $null = $p.Handle
@@ -137,6 +142,7 @@ jobs:
             ${{ runner.temp }}/about.png
             ${{ runner.temp }}/timeline.png
             ${{ runner.temp }}/usage.png
+            ${{ runner.temp }}/install.png
             ${{ runner.temp }}/settings/*.png
             ${{ runner.temp }}/manual/*.docx
             ${{ runner.temp }}/manual/*.pptx
@@ -150,7 +156,7 @@ jobs:
         run: |
           $d = Join-Path $env:RUNNER_TEMP 'shots-repo'
           New-Item -ItemType Directory -Force $d | Out-Null
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'about.png'), (Join-Path $env:RUNNER_TEMP 'timeline.png'), (Join-Path $env:RUNNER_TEMP 'usage.png') $d
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'about.png'), (Join-Path $env:RUNNER_TEMP 'timeline.png'), (Join-Path $env:RUNNER_TEMP 'usage.png'), (Join-Path $env:RUNNER_TEMP 'install.png') $d
           Copy-Item (Join-Path $env:RUNNER_TEMP 'settings\*.png') $d
           Copy-Item (Join-Path $env:RUNNER_TEMP 'manual\*.docx'), (Join-Path $env:RUNNER_TEMP 'manual\*.pptx'), (Join-Path $env:RUNNER_TEMP 'manual\ocr.txt'), (Join-Path $env:RUNNER_TEMP 'manual\rec.*') $d
           Set-Location $d

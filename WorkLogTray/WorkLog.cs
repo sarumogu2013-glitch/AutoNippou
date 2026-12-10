@@ -49,7 +49,7 @@ namespace WorkLog
     static class Core
     {
         public const int IntervalSec = 60;   // 記録間隔（秒）
-        public const string Version = "0.29.1";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
+        public const string Version = "0.29.2";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
         public static readonly bool Test = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WORKLOG_TEST"));
         public static readonly string Dir = Test ? Environment.GetEnvironmentVariable("WORKLOG_TEST")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkLog");
@@ -1073,7 +1073,45 @@ namespace WorkLog
 
         public static string FindExe(Settings s)
         {
-            if (s.ClaudePath.Length > 0) return File.Exists(s.ClaudePath) ? s.ClaudePath : null;
+            if (s.ClaudePath.Length > 0)
+            {
+                if (File.Exists(s.ClaudePath)) return s.ClaudePath;
+                // 0.29.2: 保存した場所がなくなった（デスクトップアプリが更新されて、版のフォルダ claude-code\<版> が変わったなど）。
+                // 同じ claude-code の下のいちばん新しい版を使い、なければ自動で探す（見つかったら設定も直す）
+                string moved = Moved(s.ClaudePath);
+                if (moved != null) { Remember(s.ClaudePath, moved); return moved; }
+                string auto = FindAuto();
+                if (auto != null) Remember(s.ClaudePath, "");   // 自動で探すのに戻す
+                return auto;
+            }
+            return FindAuto();
+        }
+
+        static void Remember(string old, string now)
+        {
+            Core.Error("AIの接続先", "Claude Code が " + old + " になくなったため、" + (now.Length > 0 ? now + " を使います" : "自動で探すのに戻します"));
+            try { Settings.SetClaudePath(now); } catch (Exception ex) { Core.Error("AIの接続先", ex.Message); }
+        }
+
+        // なくなった場所と同じ claude-code フォルダの下で、いちばん新しい版の claude.exe（なければ null）
+        public static string Moved(string saved)
+        {
+            try
+            {
+                string[] parts = saved.Split('\\', '/');
+                int i = Array.FindLastIndex(parts, x => x.Equals("claude-code", StringComparison.OrdinalIgnoreCase));
+                if (i <= 0) return null;
+                string root = string.Join(Path.DirectorySeparatorChar.ToString(), parts.Take(i + 1));
+                if (!Directory.Exists(root)) return null;
+                return Directory.GetFiles(root, "claude.exe", SearchOption.AllDirectories)
+                    .Where(f => !IsDesktopApp(f) && f.Substring(root.Length).Count(c => c == '\\' || c == '/') <= 3)
+                    .OrderByDescending(PathVersion).ThenByDescending(f => File.GetLastWriteTime(f)).FirstOrDefault();
+            }
+            catch { return null; }
+        }
+
+        static string FindAuto()
+        {
             string path = Environment.GetEnvironmentVariable("PATH") + ";" + Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User);
             foreach (string d in path.Split(';'))
             {
@@ -1280,12 +1318,35 @@ namespace WorkLog
         {
             auth = null;
             exe = FindExe(s);
+            if (exe == null) exe = DeepOnce();
             if (exe == null) return "Claude Code（claude.exe）が見つかりません";
             try { auth = Status(exe); }
             catch (Exception ex) { return "Claude Code のログイン状態を確かめられません: " + ex.Message; }
             if (!auth.LoggedIn) return "Claude Code にログインしていません";
             if (auth.Method != "claude.ai") return "Claude Code のログインが claude.ai のプランではありません（" + auth.Method + "）。API の従量課金になるため使いません";
             return null;
+        }
+
+        // 0.29.2: 見つからないときは「詳しく探す」を自分で行う（6時間に1回まで。見つかったら設定に入れる）
+        static DateTime lastDeep = DateTime.MinValue;
+        static readonly object deepLock = new object();
+        static string DeepOnce()
+        {
+            if (Core.Test) return null;
+            lock (deepLock)
+            {
+                if (DateTime.Now - lastDeep < TimeSpan.FromHours(6)) return null;
+                lastDeep = DateTime.Now;
+            }
+            try
+            {
+                List<KeyValuePair<string, string>> found = DeepSearch(null);
+                if (found.Count == 0) return null;
+                Core.Error("AIの接続先", "Claude Code が見つからなかったため詳しく探し、" + found[0].Key + " を使います");
+                Settings.SetClaudePath(found[0].Key);
+                return found[0].Key;
+            }
+            catch (Exception ex) { Core.Error("AIの接続先", ex.Message); return null; }
         }
 
         // 日報の文を作る。呼び出しは ai_calls.log に残す
@@ -8998,6 +9059,21 @@ namespace WorkLog
             eq("録画: 操作の記録", ManualRec.HistoryText(mroot, 100).Replace("\n", " | "), "00:05 クリック ボタン「印刷」 [EXCEL] 見積.xlsx - Excel | 01:15 キー Ctrl+S [EXCEL] 見積.xlsx - Excel | ");
             eq("録画: 見出しの動画の時刻", Manual.HeadText(new Manual.Step { Head = "印刷する", Time = "01:15" }) + " / " + Manual.SummaryText(new Manual.Doc { Summary = "見積を印刷", Video = ManualRec.VideoName }).Replace("\n", " | "),
                 "印刷する（動画 01:15） / 見積を印刷 | 動画: 操作の動画.avi（手順の時刻は動画の時刻）");
+
+            // 0.29.2: 保存した Claude Code の場所がなくなったら（デスクトップアプリの更新で版のフォルダが変わった）、同じ claude-code の下の新しい版を使う
+            string ccRoot = Path.Combine(Core.Dir, "cc", "Claude", "claude-code");
+            foreach (string v in new[] { "2.1.40", "2.1.9" })
+            {
+                Directory.CreateDirectory(Path.Combine(ccRoot, v));
+                File.WriteAllText(Path.Combine(ccRoot, v, "claude.exe"), "");
+            }
+            string gone = Path.Combine(ccRoot, "2.1.30", "claude.exe");
+            eq("Claude Code の場所が変わった", ClaudeCli.Moved(gone) == Path.Combine(ccRoot, "2.1.40", "claude.exe") ? "新しい版" : (ClaudeCli.Moved(gone) ?? "(なし)"), "新しい版");
+            Settings.SetClaudePath(gone);
+            string fe = ClaudeCli.FindExe(Settings.Get());
+            eq("Claude Code の場所が変わったら設定も直す", (fe == Path.Combine(ccRoot, "2.1.40", "claude.exe")) + " " + (Settings.Get().ClaudePath == fe), "True True");
+            Settings.SetClaudePath("");
+            eq("claude-code の外の場所は推測しない", (ClaudeCli.Moved(Path.Combine(Core.Dir, "other", "claude.exe")) ?? "(なし)"), "(なし)");
 
             // 表の列の幅（0.28.1）: 中身に合わせる列もドラッグで変えられる・変えた幅を次に開いたときも使う
             Func<int[]> showGrid = null;

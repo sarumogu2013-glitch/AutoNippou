@@ -49,7 +49,7 @@ namespace WorkLog
     static class Core
     {
         public const int IntervalSec = 60;   // 記録間隔（秒）
-        public const string Version = "0.29.2";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
+        public const string Version = "0.30.0";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
         public static readonly bool Test = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WORKLOG_TEST"));
         public static readonly string Dir = Test ? Environment.GetEnvironmentVariable("WORKLOG_TEST")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkLog");
@@ -139,6 +139,7 @@ namespace WorkLog
         public string LinkName = "";   // 日報リンクのボタン名（空なら「日報リンク」）。名前と開く先はリポジトリに置かないので既定は空
         public string LinkUrl = "";    // 日報リンクで開く URL かファイル（Excel の日報など）。空ならボタンを出さない
         public bool ScreenRead = true;   // 前面のウィンドウの文字を PC の中で読む（画像は残さない・AI に見せない）
+        public bool StandaloneHinted = false;   // 「単体の Claude Code を入れると安定します」を案内した（1回だけ）
         public bool ScreenAsked = false; // 画面の文字・ブーストを使うか、本人に聞いたか（聞くまでは撮らない）
         public string ImageAiOk = "";    // 画像の AI 解析を本人が確かめて許可したときのアカウント・プラン・モデル（変わったらもう一度確かめる。空なら画像を送らない）
         public bool BoostAuto = true;    // まだ覚えていない画面（アプリ＋タイトル）を5分使ったら自動でブーストする（false は手で始めたときだけ）
@@ -181,6 +182,7 @@ namespace WorkLog
             add("日報リンクのボタン名（空なら「日報リンク」）", "LinkName", LinkName);
             add("日報リンクで開く URL かファイル（空ならボタンを出さない。{yyyy} {MM} {dd} は今日の年・月・日）", "LinkUrl", LinkUrl);
             add("前面のウィンドウの文字を PC の中で読む（1=読む 0=読まない。画像は残さず AI にも見せない）", "ScreenRead", ScreenRead ? "1" : "0");
+            add("単体の Claude Code の案内をした（1=した）", "StandaloneHinted", StandaloneHinted ? "1" : "0");
             add("画面の文字・ブーストを使うか聞いた（1=聞いた。0 なら次の起動で聞く。聞くまでは撮らない）", "ScreenAsked", ScreenAsked ? "1" : "0");
             add("画像の AI 解析を許可したアカウント・プラン・モデル（設定のタブ「画面」の「画像の AI 解析の確認」で入る。空なら画像を送らない）", "ImageAiOk", ImageAiOk);
             add("まだ覚えていない画面（アプリ＋タイトル）を5分使ったら自動でブーストする（1=自動 0=手で始めたときだけ）", "BoostAuto", BoostAuto ? "1" : "0");
@@ -213,6 +215,15 @@ namespace WorkLog
             Settings s;
             lock (cacheLock) s = Parse(File.Exists(FilePath) ? Core.ReadText(FilePath) : "");
             s.ClaudePath = path ?? "";
+            Save(s);
+        }
+
+        public static void SetStandaloneHinted()
+        {
+            Settings s;
+            lock (cacheLock) s = Parse(File.Exists(FilePath) ? Core.ReadText(FilePath) : "");
+            if (s.StandaloneHinted) return;
+            s.StandaloneHinted = true;
             Save(s);
         }
 
@@ -339,6 +350,7 @@ namespace WorkLog
                         case "LinkUrl": if (v.Length > 0) s.LinkUrl = v; break;
                         case "ScreenRead": s.ScreenRead = v == "1" || v.ToLower() == "true"; break;
                         case "ImageAiOk": s.ImageAiOk = v; break;
+                        case "StandaloneHinted": s.StandaloneHinted = v == "1" || v.ToLower() == "true"; break;
                         case "ScreenAsked": s.ScreenAsked = v == "1" || v.ToLower() == "true"; break;
                         case "BoostAuto": s.BoostAuto = v == "1" || v.ToLower() == "true"; break;
                         case "BoostPerDay": s.BoostPerDay = int.Parse(v); break;
@@ -1071,10 +1083,46 @@ namespace WorkLog
                    p.IndexOf(@"\AnthropicClaude\", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        // デスクトップアプリの中の Claude Code（claude-code\<版>\claude.exe）か。版が上がるたびに場所が変わる
+        public static bool IsBundled(string p)
+        {
+            return p != null && p.Split('\\', '/').Any(x => x.Equals("claude-code", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 0.30.0: 単体の Claude Code（公式の手順で入れたもの。PATH の上か %USERPROFILE%\.local\bin。更新しても場所が変わらない）
+        public static string FindStandalone()
+        {
+            string path = Environment.GetEnvironmentVariable("PATH") + ";" + Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User);
+            foreach (string d in path.Split(';'))
+            {
+                try
+                {
+                    if (d.Trim().Length == 0) continue;
+                    string p = Path.Combine(Environment.ExpandEnvironmentVariables(d.Trim().Trim('"')), "claude.exe");
+                    if (File.Exists(p) && !IsDesktopApp(p) && !IsBundled(p)) return p;
+                }
+                catch { }
+            }
+            string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "claude.exe");
+            return File.Exists(home) ? home : null;
+        }
+
+        public static volatile bool SwitchedToStandalone;   // デスクトップアプリの中のものから単体のものに切り替えた（トレイが知らせる）
+
         public static string FindExe(Settings s)
         {
             if (s.ClaudePath.Length > 0)
             {
+                if (File.Exists(s.ClaudePath) && !IsBundled(s.ClaudePath)) return s.ClaudePath;   // 利用者が選んだ単体のもの
+                // デスクトップアプリの中のものが保存されていても、単体のものが入ったらそちらを使う（場所が変わらないので安定する）
+                string sa = FindStandalone();
+                if (sa != null)
+                {
+                    Core.Error("AIの接続先", "単体の Claude Code が入ったため、" + sa + " を使います（前: " + s.ClaudePath + "）");
+                    try { Settings.SetClaudePath(""); } catch (Exception ex) { Core.Error("AIの接続先", ex.Message); }
+                    SwitchedToStandalone = true;
+                    return sa;
+                }
                 if (File.Exists(s.ClaudePath)) return s.ClaudePath;
                 // 0.29.2: 保存した場所がなくなった（デスクトップアプリが更新されて、版のフォルダ claude-code\<版> が変わったなど）。
                 // 同じ claude-code の下のいちばん新しい版を使い、なければ自動で探す（見つかったら設定も直す）
@@ -1126,6 +1174,9 @@ namespace WorkLog
             if (File.Exists(home)) return home;
             return FindDesktop();
         }
+
+        // 案内: デスクトップアプリの中の Claude Code を使っているとき（AIの接続先・吹き出しに出す）
+        public const string StandaloneHint = "Claude Code を単体で入れると安定します（デスクトップアプリの中のものは、更新のたびに場所が変わります）";
 
         // Claude デスクトップアプリが入れる Claude Code の置き場所（claude-code\<版>\claude.exe か claude-code\<版>\<build>\claude.exe）
         public static List<string> DesktopRoots()
@@ -3447,15 +3498,56 @@ namespace WorkLog
         }
 
         // Claude Code を使えないときに知らせる（確かめるのに数秒かかるので別スレッドで）
-        void CheckAi()
+        // 起動したときと、そのあと10分ごと（ExeTick）に確かめる
+        // ・使えないときは知らせる（起動したときだけ）
+        // ・デスクトップアプリの中の Claude Code を使っていれば、単体で入れる案内を1回だけ出す
+        // ・単体の Claude Code が入って切り替わったら知らせる（ログインしていなければログインの案内）
+        string lastExe;
+        DateTime lastExeCheck = DateTime.MinValue;
+        bool exeChecking;
+
+        void CheckAi() { CheckExe(true); }
+
+        void ExeTick()
         {
+            if (exeChecking || DateTime.Now - lastExeCheck < TimeSpan.FromMinutes(10)) return;
+            CheckExe(false);
+        }
+
+        void CheckExe(bool startup)
+        {
+            exeChecking = true;
+            lastExeCheck = DateTime.Now;
             var t = new Thread(() =>
             {
-                string exe;
+                string exe = null, problem = null;
                 ClaudeCli.Auth auth;
-                string problem = ClaudeCli.Problem(Settings.Get(), out exe, out auth);
-                if (problem != null)
-                    ui.Post(_ => Balloon("AI（Claude Code）を使えません", problem, ToolTipIcon.Warning, ShowAiForm), null);
+                if (!startup)
+                {
+                    // 10分ごとの確認は、使う Claude Code が変わったときと、案内がまだのときだけ（ログインの確認は時間がかかるため）
+                    string now = ClaudeCli.FindExe(Settings.Get());
+                    bool needHint = now != null && ClaudeCli.IsBundled(now) && !Settings.Get().StandaloneHinted;
+                    if (now == lastExe && !ClaudeCli.SwitchedToStandalone && !needHint) { ui.Post(_ => exeChecking = false, null); return; }
+                }
+                try { problem = ClaudeCli.Problem(Settings.Get(), out exe, out auth); }
+                catch (Exception ex) { problem = ex.Message; }
+                bool switched = ClaudeCli.SwitchedToStandalone || (lastExe != null && exe != null && exe != lastExe && ClaudeCli.IsBundled(lastExe) && !ClaudeCli.IsBundled(exe));
+                ClaudeCli.SwitchedToStandalone = false;
+                bool hint = exe != null && ClaudeCli.IsBundled(exe) && !Settings.Get().StandaloneHinted && !Core.Test;
+                ui.Post(_ =>
+                {
+                    exeChecking = false;
+                    if (exe != null) lastExe = exe;
+                    if (switched)
+                        Balloon("単体の Claude Code に切り替えました", problem == null ? exe : problem + "（ここをクリックして「ログイン」）", problem == null ? ToolTipIcon.Info : ToolTipIcon.Warning, ShowAiForm);
+                    else if (problem != null && startup)
+                        Balloon("AI（Claude Code）を使えません", problem, ToolTipIcon.Warning, ShowAiForm);
+                    else if (hint && problem == null)
+                    {
+                        try { Settings.SetStandaloneHinted(); } catch { }
+                        Balloon("Claude Code を単体で入れると安定します", "ここをクリック →「Claude Code の入れ方」", ToolTipIcon.Info, ShowAiForm);
+                    }
+                }, null);
             });
             t.IsBackground = true;
             t.Start();
@@ -3504,6 +3596,7 @@ namespace WorkLog
         void OnTick()
         {
             if (!off) logger.Tick();
+            if (!Core.Test) ExeTick();
             string st = "作業ログ " + RecordStatus();
             tray.Text = st.Length > 63 ? st.Substring(0, 63) : st;
             if (form != null && !form.IsDisposed && form.Visible) form.SetRecordStatus(RecordStatus());
@@ -6497,7 +6590,7 @@ namespace WorkLog
                 ScreenRead = screenRead.Checked, BoostAuto = boostAuto.Checked, ScreenAsked = true,
                 BoostPerDay = (int)boostPerDay.Value, BoostMinutes = (int)boostMinutes.Value,
                 UsageLimit5h = Settings.Get().UsageLimit5h, UsageLimitWeek = Settings.Get().UsageLimitWeek,
-                ImageAiOk = Settings.Get().ImageAiOk,
+                ImageAiOk = Settings.Get().ImageAiOk, StandaloneHinted = Settings.Get().StandaloneHinted,
                 BreakStart = breakOn.Checked ? breakStart.Value.TimeOfDay - TimeSpan.FromSeconds(breakStart.Value.Second) : TimeSpan.Zero,
                 BreakEnd = breakOn.Checked ? breakEnd.Value.TimeOfDay - TimeSpan.FromSeconds(breakEnd.Value.Second) : TimeSpan.Zero
             };
@@ -6672,6 +6765,7 @@ namespace WorkLog
                 sb.AppendLine("Claude Code: " + (exe == null ? "見つかりません" : exe + "（" + ClaudeCli.Version(exe) + "）"));
                 if (exe == null) sb.AppendLine("　" + ClaudeCli.NotFoundHelp().Replace("\r\n", "\r\n　"));
                 if (exe != null) sb.AppendLine("　種類: " + ClaudeCli.Source(exe));
+                if (exe != null && ClaudeCli.IsBundled(exe)) sb.AppendLine("　→ " + ClaudeCli.StandaloneHint + "。「Claude Code の入れ方」から入れて「ログイン」");
                 sb.AppendLine("　探し方: " + (s.ClaudePath.Length > 0 ? "settings.ini の ClaudePath" : "PATH・%USERPROFILE%\\.local\\bin・Claude デスクトップアプリの中から自動"));
                 if (a != null)
                 {
@@ -9074,6 +9168,9 @@ namespace WorkLog
             eq("Claude Code の場所が変わったら設定も直す", (fe == Path.Combine(ccRoot, "2.1.40", "claude.exe")) + " " + (Settings.Get().ClaudePath == fe), "True True");
             Settings.SetClaudePath("");
             eq("claude-code の外の場所は推測しない", (ClaudeCli.Moved(Path.Combine(Core.Dir, "other", "claude.exe")) ?? "(なし)"), "(なし)");
+
+            // 0.30.0: デスクトップアプリの中のもの（版のフォルダ）か
+            eq("デスクトップアプリの中の Claude Code", ClaudeCli.IsBundled(@"C:\Users\a\AppData\Roaming\Claude\claude-code\2.1.30\claude.exe") + " " + ClaudeCli.IsBundled(@"C:\Users\a\.local\bin\claude.exe"), "True False");
 
             // 表の列の幅（0.28.1）: 中身に合わせる列もドラッグで変えられる・変えた幅を次に開いたときも使う
             Func<int[]> showGrid = null;

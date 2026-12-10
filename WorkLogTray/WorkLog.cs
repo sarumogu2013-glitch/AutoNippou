@@ -49,7 +49,7 @@ namespace WorkLog
     static class Core
     {
         public const int IntervalSec = 60;   // 記録間隔（秒）
-        public const string Version = "0.30.0";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
+        public const string Version = "0.30.1";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
         public static readonly bool Test = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WORKLOG_TEST"));
         public static readonly string Dir = Test ? Environment.GetEnvironmentVariable("WORKLOG_TEST")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkLog");
@@ -3571,12 +3571,18 @@ namespace WorkLog
                     else if (hint && problem == null)
                     {
                         try { Settings.SetStandaloneHinted(); } catch { }
-                        Balloon("Claude Code を単体で入れると安定します", "ここをクリック →「Claude Code の入れ方」", ToolTipIcon.Info, ShowAiForm);
+                        Balloon("Claude Code を単体で入れると安定します", "ここをクリックすると、入れ方を順に案内します", ToolTipIcon.Info, ShowInstallGuide);
                     }
                 }, null);
             });
             t.IsBackground = true;
             t.Start();
+        }
+
+        void ShowInstallGuide()
+        {
+            using (var f = new InstallGuideForm(icon)) f.ShowDialog();
+            CheckExe(false);
         }
 
         public void ShowAiForm()
@@ -6653,6 +6659,120 @@ namespace WorkLog
         }
     }
 
+    // Claude Code の入れ方の案内（0.30.1）: 公式の手順（PowerShell で1行）を、ボタンで順に進める。
+    // コマンドはコピーするだけで、実行は利用者が PowerShell に貼り付けて行う。入ったか・ログインしたかは自分で確かめて表示する
+    class InstallGuideForm : Form
+    {
+        public const string Command = "irm https://claude.ai/install.ps1 | iex";   // 公式の手順（Windows PowerShell）
+        public const string DocsUrl = "https://code.claude.com/docs/en/setup";
+        readonly Label s1 = Step(), s2 = Step(), s3 = Step();
+        readonly Button login;
+        readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer { Interval = 3000 };
+        bool checking, done;
+
+        static Label Step() { return new Label { AutoSize = true, Margin = new Padding(24, 2, 3, 10), ForeColor = Color.DimGray }; }
+
+        static Label Head(string s) { return new Label { Text = s, AutoSize = true, Font = new Font("Meiryo UI", 11f, FontStyle.Bold), Margin = new Padding(3, 10, 3, 4) }; }
+
+        public InstallGuideForm(Icon icon)
+        {
+            Text = "Claude Code の入れ方";
+            Icon = icon;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Meiryo UI", 10f);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            var t = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Padding = new Padding(14), MaximumSize = new Size(640, 0) };
+
+            t.Controls.Add(Head("1. コマンドをコピー"));
+            var cmd = new TextBox { Text = Command, ReadOnly = true, Width = 420, Margin = new Padding(24, 2, 3, 2), Font = new Font("Consolas", 10f) };
+            var copy = new Button { Text = "コピー", AutoSize = true, Margin = new Padding(24, 4, 3, 2) };
+            copy.Click += (o, e) => { try { Clipboard.SetText(Command); s1.Text = "✔ コピーしました"; s1.ForeColor = Color.SeaGreen; } catch (Exception ex) { s1.Text = "コピーできませんでした: " + ex.Message; } };
+            t.Controls.Add(cmd);
+            t.Controls.Add(copy);
+            t.Controls.Add(s1);
+
+            t.Controls.Add(Head("2. PowerShell に貼り付けて Enter"));
+            var ps = new Button { Text = "PowerShell を開く", AutoSize = true, Margin = new Padding(24, 2, 3, 2) };
+            ps.Click += (o, e) => { try { Process.Start(new ProcessStartInfo("powershell.exe") { UseShellExecute = true }); } catch (Exception ex) { s2.Text = "開けませんでした: " + ex.Message; } };
+            t.Controls.Add(ps);
+            s2.Text = "開いた黒い画面で 右クリック（か Ctrl+V）で貼り付けて Enter。終わるまで1〜2分（自動で確かめます）";
+            t.Controls.Add(s2);
+
+            t.Controls.Add(Head("3. ログイン"));
+            login = new Button { Text = "ログイン（ブラウザが開きます）", AutoSize = true, Enabled = false, Margin = new Padding(24, 2, 3, 2) };
+            login.Click += (o, e) => Login();
+            t.Controls.Add(login);
+            s3.Text = "Claude のアカウント（Pro / Max）でログイン。終わったら黒い画面を閉じる（自動で確かめます）";
+            t.Controls.Add(s3);
+
+            var docs = new LinkLabel { Text = "公式の説明（英語）", AutoSize = true, Margin = new Padding(3, 12, 3, 3) };
+            docs.LinkClicked += (o, e) => { try { Process.Start(DocsUrl); } catch { } };
+            t.Controls.Add(docs);
+            var close = new Button { Text = "閉じる", AutoSize = true, DialogResult = DialogResult.OK, Margin = new Padding(3, 10, 3, 3) };
+            t.Controls.Add(close);
+            CancelButton = close;
+            Controls.Add(t);
+
+            poll.Tick += (o, e) => Check();
+            Shown += (o, e) => { Check(); poll.Start(); };
+            FormClosed += (o, e) => poll.Stop();
+        }
+
+        // 入ったか・ログインしたかを確かめる（別スレッド）
+        void Check()
+        {
+            if (checking || done) return;
+            checking = true;
+            var th = new Thread(() =>
+            {
+                string exe = ClaudeCli.FindStandalone();
+                ClaudeCli.Auth a = null;
+                if (exe != null) { try { a = ClaudeCli.Status(exe); } catch { } }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        checking = false;
+                        if (exe == null) return;
+                        s2.Text = "✔ 入りました（" + exe + "）";
+                        s2.ForeColor = Color.SeaGreen;
+                        login.Enabled = true;
+                        if (a != null && a.LoggedIn && a.Method == "claude.ai")
+                        {
+                            s3.Text = "✔ ログインしました（" + ClaudeCli.Describe(a) + "）。これで完了です";
+                            s3.ForeColor = Color.SeaGreen;
+                            login.Enabled = false;
+                            done = true;
+                            try { Settings.SetClaudePath(""); } catch { }   // 単体のものを自動で使う
+                        }
+                        else if (a != null && a.LoggedIn)
+                        {
+                            s3.Text = "claude.ai のプランではないログインです（" + a.Method + "）。「ログイン」で Claude のアカウントに入り直してください";
+                            s3.ForeColor = Color.Firebrick;
+                        }
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        void Login()
+        {
+            string exe = ClaudeCli.FindStandalone();
+            if (exe == null) return;
+            try { Process.Start(new ProcessStartInfo("cmd.exe", "/k \"\"" + exe + "\" auth login\"") { UseShellExecute = true }); }
+            catch (Exception ex) { s3.Text = "始められませんでした: " + ex.Message; }
+        }
+    }
+
     // AIの接続先: 日報を作るときにどの Claude Code・どのログインを使うか、何をどこへ渡したかの履歴を見る
     class AiForm : Form
     {
@@ -6763,15 +6883,11 @@ namespace WorkLog
             t.Start();
         }
 
-        // Claude Code の入れ方（公式のページ）をブラウザで開く。入れるのは利用者が公式の手順で行う
+        // Claude Code の入れ方: 手順を順に案内する画面（0.30.1）。入れるのは利用者（アプリはコマンドを実行しない）
         void Install()
         {
-            try
-            {
-                Process.Start("https://code.claude.com/docs/en/setup");
-                info.Text = "入れ方のページを開きました。入れたあと「再確認」→「ログイン」。";
-            }
-            catch (Exception ex) { info.Text = "ブラウザを開けませんでした: " + ex.Message + "（https://code.claude.com/docs/en/setup）"; }
+            using (var f = new InstallGuideForm(Icon)) f.ShowDialog(this);
+            Recheck(true);
         }
 
         // Claude Code の場所・ログイン・環境変数を確かめる（数秒かかるので別スレッドで）
@@ -6791,7 +6907,7 @@ namespace WorkLog
                 sb.AppendLine("Claude Code: " + (exe == null ? "見つかりません" : exe + "（" + ClaudeCli.Version(exe) + "）"));
                 if (exe == null) sb.AppendLine("　" + ClaudeCli.NotFoundHelp().Replace("\r\n", "\r\n　"));
                 if (exe != null) sb.AppendLine("　種類: " + ClaudeCli.Source(exe));
-                if (exe != null && ClaudeCli.IsBundled(exe)) sb.AppendLine("　→ " + ClaudeCli.StandaloneHint + "。「Claude Code の入れ方」から入れて「ログイン」");
+                if (exe != null && ClaudeCli.IsBundled(exe)) sb.AppendLine("　→ " + ClaudeCli.StandaloneHint + "。下の「Claude Code の入れ方」で順に案内します");
                 sb.AppendLine("　探し方: " + (s.ClaudePath.Length > 0 ? "settings.ini の ClaudePath" : "PATH・%USERPROFILE%\\.local\\bin・Claude デスクトップアプリの中から自動"));
                 if (a != null)
                 {
@@ -9452,6 +9568,24 @@ namespace WorkLog
                 }
                 catch (Exception ex) { recResult = "（使えません）" + ex; }
                 Core.WriteText(Path.Combine(args[1], "rec.txt"), recResult);
+                return 0;
+            }
+
+            // テスト用: Claude Code の入れ方の案内の画面を画像にして終わる（見た目の確認）
+            if (args.Length >= 2 && args[0] == "--screenshot-install" && Core.Test)
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (var f = new InstallGuideForm(SystemIcons.Application))
+                {
+                    f.Show();
+                    Application.DoEvents();
+                    using (var bmp = new Bitmap(f.Width, f.Height))
+                    {
+                        f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height));
+                        bmp.Save(args[1], System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }
                 return 0;
             }
 

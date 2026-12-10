@@ -49,7 +49,7 @@ namespace WorkLog
     static class Core
     {
         public const int IntervalSec = 60;   // 記録間隔（秒）
-        public const string Version = "0.30.1";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
+        public const string Version = "0.30.2";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
         public static readonly bool Test = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WORKLOG_TEST"));
         public static readonly string Dir = Test ? Environment.GetEnvironmentVariable("WORKLOG_TEST")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkLog");
@@ -6291,7 +6291,7 @@ namespace WorkLog
             var name = new Label { Text = "作業ログ・日報", AutoSize = true, Font = new Font(Font.FontFamily, 15f, FontStyle.Bold) };
             var ver = new Label { Text = "バージョン " + Core.Version + (Core.Test ? "（テスト）" : ""), AutoSize = true, Margin = new Padding(3, 4, 3, 14) };
             var ai = new Label { Text = "AI（Anthropic の Claude）が作成したソフトウェアです。無保証です。", AutoSize = true, ForeColor = Color.DimGray };
-            var link = new LinkLabel { Text = "更新履歴（GitHub のリリース）", AutoSize = true, Margin = new Padding(3, 8, 3, 18) };
+            var link = new LinkLabel { Text = "更新履歴（GitHub のリリース）", AutoSize = true, Margin = new Padding(3, 8, 3, 18), TabStop = false };   // 開いたときに Enter がリンクに行かないように
             link.LinkClicked += (o, e) => { try { Process.Start(Updater.Releases); } catch (Exception ex) { Core.Error("リンク", ex.Message); } };
             var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, AutoSize = true, MinimumSize = new Size(96, 0) };
             foreach (Control c in new Control[] { logo, name, ver, ai, link, ok })
@@ -6303,6 +6303,11 @@ namespace WorkLog
             Controls.Add(t);
             AcceptButton = ok;
             CancelButton = ok;
+            // Enter・Esc で閉じる（開いたときは OK に入力が当たるように）
+            ActiveControl = ok;
+            Shown += (o, e) => ok.Focus();
+            KeyPreview = true;
+            KeyDown += (o, e) => { if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Escape) { e.Handled = e.SuppressKeyPress = true; DialogResult = DialogResult.OK; Close(); } };
         }
     }
 

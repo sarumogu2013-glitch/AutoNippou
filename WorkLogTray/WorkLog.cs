@@ -1237,16 +1237,25 @@ namespace WorkLog
         // デスクトップアプリ本体（Electron のアプリ。resources\app.asar がある）は動かさない。見つかったもの（場所と --version）を返す
         public static List<KeyValuePair<string, string>> DeepSearch(Action<string> progress)
         {
+            // 0.30.0: 見つかりやすい・安定する場所から先に探す（60秒で打ち切るので、後ろほど探しきれないことがある）
+            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             var roots = new List<string>
             {
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Path.Combine(user, ".local"),                                                        // 公式の手順の単体版
+                Path.Combine(user, ".claude"),                                                       // 前の版の単体版（.claude\local）
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"),
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local"),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                 Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
             };
             var skip = new[] { "Temp", "INetCache", "Microsoft", "Google", "Mozilla", "WorkLog", "CrashDumps", "D3DSCache", "pip", "npm-cache" };
             var files = new List<string>();
+            // まず決まった場所（PATH・.local\bin・デスクトップアプリの中）を見る
+            string quick = FindStandalone();
+            if (quick != null) files.Add(quick);
+            quick = FindDesktop();
+            if (quick != null) files.Add(quick);
             DateTime until = DateTime.Now.AddSeconds(60);
             Action<string, int> walk = null;
             walk = (dir, depth) =>
@@ -1279,7 +1288,8 @@ namespace WorkLog
             }
             catch { }
             var found = new List<KeyValuePair<string, string>>();
-            foreach (string f in files.Distinct(StringComparer.OrdinalIgnoreCase))
+            // 確かめるのも、使う順（単体のもの → そのほか → デスクトップアプリの中のもの。同じなら新しい版）に
+            foreach (string f in files.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(Rank).ThenByDescending(PathVersion).ThenByDescending(x => File.GetLastWriteTime(x)))
             {
                 if (IsDesktopApp(f) || File.Exists(Path.Combine(Path.GetDirectoryName(f), "resources", "app.asar"))) continue;
                 if (progress != null) progress("確かめています: " + f);
@@ -1287,7 +1297,23 @@ namespace WorkLog
                 try { v = RunExe(f, "--version", null, 15000).Trim(); } catch { continue; }
                 if (v.IndexOf("Claude Code", StringComparison.OrdinalIgnoreCase) >= 0) found.Add(new KeyValuePair<string, string>(f, v));
             }
-            return found.OrderByDescending(x => PathVersion(x.Value + "\\" + x.Key)).ToList();
+            return found.OrderBy(x => Rank(x.Key)).ThenByDescending(x => PathVersion(x.Value + "\\" + x.Key)).ThenByDescending(x => File.GetLastWriteTime(x.Key)).ToList();
+        }
+
+        // 詳しく探すで見つけたものの使う順: 0=単体（.local・.claude の中か PATH の上。場所が変わらない）1=そのほか 2=デスクトップアプリの中（版のフォルダ。更新で場所が変わる）
+        public static int Rank(string f)
+        {
+            if (IsBundled(f)) return 2;
+            string[] parts = f.Split('\\', '/');
+            if (parts.Any(x => x.Equals(".local", StringComparison.OrdinalIgnoreCase) || x.Equals(".claude", StringComparison.OrdinalIgnoreCase))) return 0;
+            try
+            {
+                string dir = Path.GetDirectoryName(f);
+                string path = Environment.GetEnvironmentVariable("PATH") + ";" + Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User);
+                if (path.Split(';').Any(d => d.Trim().Length > 0 && string.Equals(Environment.ExpandEnvironmentVariables(d.Trim().Trim('"')).TrimEnd('\\', '/'), dir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))) return 0;
+            }
+            catch { }
+            return 1;
         }
 
         // 見つからないときの案内（「AIの接続先」に出す）
@@ -9170,6 +9196,8 @@ namespace WorkLog
             eq("claude-code の外の場所は推測しない", (ClaudeCli.Moved(Path.Combine(Core.Dir, "other", "claude.exe")) ?? "(なし)"), "(なし)");
 
             // 0.30.0: デスクトップアプリの中のもの（版のフォルダ）か
+            eq("詳しく探すの順", string.Join(" ", new[] { @"C:\Users\a\AppData\Roaming\Claude\claude-code\2.1.40\claude.exe", @"C:\Users\a\.local\bin\claude.exe", @"D:\tools\claude\claude.exe" }
+                .Select(ClaudeCli.Rank)), "2 0 1");
             eq("デスクトップアプリの中の Claude Code", ClaudeCli.IsBundled(@"C:\Users\a\AppData\Roaming\Claude\claude-code\2.1.30\claude.exe") + " " + ClaudeCli.IsBundled(@"C:\Users\a\.local\bin\claude.exe"), "True False");
 
             // 表の列の幅（0.28.1）: 中身に合わせる列もドラッグで変えられる・変えた幅を次に開いたときも使う

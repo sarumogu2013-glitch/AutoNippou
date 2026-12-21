@@ -49,7 +49,7 @@ namespace WorkLog
     static class Core
     {
         public const int IntervalSec = 60;   // 記録間隔（秒）
-        public const string Version = "0.30.2";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
+        public const string Version = "0.31.0";   // 主.機能.修正（変わったところは CHANGELOG.md に書く。リリースのノートになる）
         public static readonly bool Test = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WORKLOG_TEST"));
         public static readonly string Dir = Test ? Environment.GetEnvironmentVariable("WORKLOG_TEST")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkLog");
@@ -115,7 +115,7 @@ namespace WorkLog
         public int IdleLimit = 300, MinMinutes = 2, MinDayMinutes = 30, RedoMinutes = 15, CatchUpDays = 7, KeepDays = 90;
         public string ClaudePath = "";
         public string Model = "claude-haiku-5-5";
-        public string FixModel = "claude-opus-5-5";   // 「AIで直す」は高いモデルで
+        public string FixModel = "claude-opus-5-6";   // 「AIで直す」は高いモデルで
         public HashSet<string> ExcludeProc = new HashSet<string>(new[] { "LockApp", "ScreenSaver", "explorer" }, StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> MaskProc = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { "OUTLOOK", "メール対応" }, { "olk", "メール対応" } };
         public List<string> MaskWords = new List<string>();
@@ -150,6 +150,39 @@ namespace WorkLog
         public string BreakText { get { return BreakStart.ToString(@"hh\:mm") + "〜" + BreakEnd.ToString(@"hh\:mm"); } }
         public bool InBreak(DateTime t) { return HasBreak && t.TimeOfDay >= BreakStart && t.TimeOfDay < BreakEnd; }
 
+        // モデルの世代（0.31.0）: settings.ini の ModelGen がこれより古い（ない）ときは、前の既定などの 5.5 の Opus・Sonnet を 5.6 に読み替える。
+        // 保存するときは必ずこの値を書くので、読み替えは1回だけ（そのあと利用者が選んだ 5.5 はそのまま）
+        public const int ModelGen = 56;
+
+        public static int ModelGenOf(string text)
+        {
+            int n;
+            Match m = Regex.Match(text, @"^[ \t]*ModelGen[ \t]*=[ \t]*(\d+)", RegexOptions.Multiline);
+            return m.Success && int.TryParse(m.Groups[1].Value, out n) ? n : 0;
+        }
+
+        static string MoveModel(string model)
+        {
+            if (model == "claude-opus-5-5") return "claude-opus-5-6";
+            if (model == "claude-sonnet-5-5") return "claude-sonnet-5-6";
+            return model;
+        }
+
+        // settings.ini にまだ ModelGen がなければ、読み替えたモデルで1回だけ書き直す（トレイの起動時。ファイルがなければ何もしない）
+        public static void SaveModelGen()
+        {
+            try
+            {
+                lock (cacheLock)
+                {
+                    if (!File.Exists(FilePath)) return;
+                    string text = Core.ReadText(FilePath);
+                    if (ModelGenOf(text) < ModelGen) Save(Parse(text));
+                }
+            }
+            catch (Exception ex) { Core.Error("設定", ex.Message); }
+        }
+
         // settings.ini の中身（設定画面で保存するときもこの形で書く）
         public string ToText()
         {
@@ -166,6 +199,7 @@ namespace WorkLog
             add("これより古いログ・旧版の日報は削除（日）", "KeepDays", KeepDays.ToString());
             add("日報を作るモデル（略称ではなく正式な名前で書く）", "Model", Model);
             add("「AIで直す」で使うモデル（略称ではなく正式な名前で書く）", "FixModel", FixModel);
+            add("モデルの世代（自動で書く。これがない古い設定は、5.5 の Opus・Sonnet を1回だけ 5.6 に読み替える）", "ModelGen", ModelGen.ToString());
             add(@"Claude Code（claude.exe）の場所。空なら PATH・%USERPROFILE%\.local\bin・Claude デスクトップアプリの中から探す", "ClaudePath", ClaudePath);
             add("集計しないプロセス（カンマ区切り）", "ExcludeProc", string.Join(",", ExcludeProc));
             add("タイトルを伏せるプロセス（プロセス名:置き換える言葉、カンマ区切り）", "MaskProc", string.Join(",", MaskProc.Select(kv => kv.Key + ":" + kv.Value)));
@@ -365,6 +399,7 @@ namespace WorkLog
                 }
                 catch { Core.Error("設定", k + " の値が読めません: " + v); }
             }
+            if (ModelGenOf(text) < ModelGen) { s.Model = MoveModel(s.Model); s.FixModel = MoveModel(s.FixModel); }
             return s;
         }
     }
@@ -1067,6 +1102,54 @@ namespace WorkLog
     {
         public class Auth { public bool LoggedIn; public string Method, Email, Org, Plan; }
 
+        // 選べるモデル（設定の一覧と、画像の AI 解析の確認で使う）
+        public static readonly string[] Models = { "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-5-5" };
+
+        // ---- 5.6 のモデルが使えないとき（0.31.0）----
+        public static readonly System.Version Need56 = new System.Version(2, 1, 354);   // 5.6 のモデルに要る Claude Code の版
+        class ModelUnavailableException : Exception
+        {
+            public readonly string Reason;
+            public ModelUnavailableException(string reason, string message) : base(message) { Reason = reason; }
+        }
+
+        // 5.6 のモデルの代わりに使う 5.5（ほかのモデルは null）
+        public static string Older(string model)
+        {
+            if (model == "claude-opus-5-6") return "claude-opus-5-5";
+            if (model == "claude-sonnet-5-6") return "claude-sonnet-5-5";
+            return null;
+        }
+
+        const string ReasonOld = "Claude Code が古い";
+
+        // Claude Code の返したエラーが「このモデルは使えない」なら短い理由、ほかのエラー（ログイン・利用枠・通信など）なら null
+        public static string ModelProblem(string error)
+        {
+            string m = (error ?? "").ToLowerInvariant();
+            if (m.Contains("does not support this model")) return ReasonOld;
+            if (m.Contains("issue with the selected model")) return "モデルがないか、使う権限がない";
+            if (m.Contains("model") && m.Contains("restricted by your organization")) return "組織の設定で使えない";
+            if (Regex.IsMatch(m, "is not available with the .*plan")) return "プランで使えない";
+            if (m.Contains("access this model") && m.Contains("data retention")) return "組織のデータの保持の設定で使えない";
+            return null;
+        }
+
+        // この版（--version の出力）の Claude Code では 5.6 のモデルが使えないか（版が読めなければ false）
+        public static bool TooOldFor56(string version)
+        {
+            Match m = Regex.Match(version ?? "", @"\d+\.\d+\.\d+");
+            return m.Success && new System.Version(m.Value) < Need56;
+        }
+
+        // 5.5 に切り替えたことを、モデルごとに起動中1回だけ error.log に残す
+        static readonly HashSet<string> switchedModels = new HashSet<string>();
+        static void LogSwitch(string model, string older, ModelUnavailableException ex)
+        {
+            lock (switchedModels) if (!switchedModels.Add(model)) return;
+            Core.Error("モデル", model + " が使えないため " + older + " を使います（" + ex.Reason + "）: " + ex.Message);
+        }
+
         // これがあると Claude Code は API の従量課金で動くので、子プロセスには渡さない
         public static readonly string[] StripEnv = { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN" };
         const string SystemPrompt = "あなたは日報作成アシスタントです。指示された形だけを出力します。";
@@ -1434,9 +1517,19 @@ namespace WorkLog
             string problem = Problem(s, out exe, out auth);
             if (problem != null) { WriteLog(date, exe, auth, null, 0, "失敗" + note + ": " + problem); throw new NeedLoginException(problem); }
 
-            string args = "-p --safe-mode --tools \"\" --no-session-persistence --output-format json --model \"" + (model ?? s.Model) +
-                          "\" --system-prompt \"" + SystemPrompt + "\"";
-            return Call(exe, auth, args, prompt, date, note, ParseJson);
+            string use = model ?? s.Model, older = Older(use);
+            try { return Call(exe, auth, TextArgs(use), prompt, date, note, ParseJson, use); }
+            catch (ModelUnavailableException ex)
+            {
+                // 5.6 が使えないときは、すぐ 5.5 で頼み直す（日報は作る）
+                LogSwitch(use, older, ex);
+                return Call(exe, auth, TextArgs(older), prompt, date, note + "（5.6 が使えず 5.5 で作成: " + ex.Reason + "）", ParseJson, older);
+            }
+        }
+
+        static string TextArgs(string model)
+        {
+            return "-p --safe-mode --tools \"\" --no-session-persistence --output-format json --model \"" + model + "\" --system-prompt \"" + SystemPrompt + "\"";
         }
 
         // 画像も見せて聞く（ブースト・マニュアル作成）。items: 画像の前に付ける文と、画像（jpg）の場所。stream-json で1回にまとめて渡す
@@ -1457,7 +1550,15 @@ namespace WorkLog
             string stdin = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(msg) + "\n";
             string args = "-p --safe-mode --tools \"\" --no-session-persistence --input-format stream-json --output-format stream-json --verbose --model \"" + (model ?? s.Model) +
                           "\" --system-prompt \"" + SystemPrompt + "\"";
-            return Call(exe, auth, args, stdin, date, note, ParseResultLine);
+            try { return Call(exe, auth, args, stdin, date, note, ParseResultLine, model ?? s.Model); }
+            catch (ModelUnavailableException ex)
+            {
+                // 画像を送る許可はモデルごとなので、5.5 には切り替えない
+                string msg2 = ex.Reason == ReasonOld ? "Claude Code の更新が必要です（" + (model ?? s.Model) + " は " + Need56 + " 以上。claude update で更新）"
+                    : (model ?? s.Model) + " を使えません（" + ex.Reason + "）。設定のタブ「AI」でモデルを選び直してください";
+                WriteLog(date, exe, auth, null, 0, "失敗" + note + ": " + msg2 + " " + ex.Message);
+                throw new Exception(msg2);
+            }
         }
 
         // stream-json の出力から、最後の結果の行（"type":"result"）を読む
@@ -1475,8 +1576,14 @@ namespace WorkLog
             throw new Exception(text.Length > 200 ? text.Substring(text.Length - 200) : text);
         }
 
-        static string Call(string exe, Auth auth, string args, string stdin, string date, string note, Func<string, Dictionary<string, object>> parse)
+        static string Call(string exe, Auth auth, string args, string stdin, string date, string note, Func<string, Dictionary<string, object>> parse, string model)
         {
+            // 5.6 のモデルが使えないときは、試し直さず・記録も残さずに ModelUnavailableException（どうするかは呼んだ側が決める）
+            Action<string> checkModel = error =>
+            {
+                string reason = Older(model) != null ? ModelProblem(error) : null;
+                if (reason != null) throw new ModelUnavailableException(reason, error);
+            };
             Exception last = null;
             for (int i = 1; i <= 2; i++)
             {
@@ -1502,6 +1609,7 @@ namespace WorkLog
                     if (Str(j, "is_error") == "True" || text.Length == 0)
                     {
                         string msg = text.Length > 0 ? text : Str(j, "subtype");
+                        checkModel(msg);
                         WriteLog(date, exe, auth, string.Join(",", models), tokens, "失敗" + note + ": " + msg);
                         if (msg.IndexOf("login", StringComparison.OrdinalIgnoreCase) >= 0) throw new NeedLoginException("Claude Code: " + msg);
                         throw new Exception("Claude Code: " + msg);
@@ -1510,7 +1618,8 @@ namespace WorkLog
                     return text;
                 }
                 catch (NeedLoginException) { throw; }
-                catch (Exception ex) { last = ex; }
+                catch (ModelUnavailableException) { throw; }
+                catch (Exception ex) { checkModel(ex.Message); last = ex; }   // JSON でない返事（文だけのエラー）もここで見る
                 if (i < 2) Thread.Sleep(15000);
             }
             throw last;
@@ -6313,8 +6422,6 @@ namespace WorkLog
 
     class SettingsForm : Form
     {
-        static readonly string[] Models = { "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5" };
-
         readonly Action saved;
         readonly DateTimePicker reportTime = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "HH:mm", ShowUpDown = true, Width = 90 };
         readonly NumericUpDown idle = Num(30, 3600), minMinutes = Num(0, 60), minDay = Num(0, 600), redo = Num(1, 600), catchUp = Num(1, 60), keep = Num(7, 3650);
@@ -6451,7 +6558,7 @@ namespace WorkLog
                 tl.RowCount++;
             }
 
-            foreach (string m in Models) { model.Items.Add(m); fixModel.Items.Add(m); }
+            foreach (string m in ClaudeCli.Models) { model.Items.Add(m); fixModel.Items.Add(m); }
             mask.Columns.Add(GridSort.NoColumn());
             mask.Columns.Add("proc", "プロセス名（例: OUTLOOK）");
             mask.Columns.Add("word", "置き換える言葉（例: メール対応）");
@@ -6648,7 +6755,7 @@ namespace WorkLog
                 MessageBox.Show(this, "Claude Code が見つかりません:\n" + s.ClaudePath + "\n\nこのまま保存しますか？", "設定",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return false;
             foreach (string m in new[] { s.Model, s.FixModel }.Distinct())
-                if (!Models.Contains(m) &&
+                if (!ClaudeCli.Models.Contains(m) &&
                     MessageBox.Show(this, "モデル「" + m + "」は一覧にない名前です。このまま保存しますか？", "設定",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
 
@@ -6908,8 +7015,9 @@ namespace WorkLog
                 ClaudeCli.Auth a;
                 string problem = ClaudeCli.Problem(s, out exe, out a);
                 var sb = new StringBuilder();
+                string ver = exe == null ? "" : ClaudeCli.Version(exe);
                 sb.AppendLine("■ 日報を作るときに使う AI");
-                sb.AppendLine("Claude Code: " + (exe == null ? "見つかりません" : exe + "（" + ClaudeCli.Version(exe) + "）"));
+                sb.AppendLine("Claude Code: " + (exe == null ? "見つかりません" : exe + "（" + ver + "）"));
                 if (exe == null) sb.AppendLine("　" + ClaudeCli.NotFoundHelp().Replace("\r\n", "\r\n　"));
                 if (exe != null) sb.AppendLine("　種類: " + ClaudeCli.Source(exe));
                 if (exe != null && ClaudeCli.IsBundled(exe)) sb.AppendLine("　→ " + ClaudeCli.StandaloneHint + "。下の「Claude Code の入れ方」で順に案内します");
@@ -6922,6 +7030,8 @@ namespace WorkLog
                 }
                 sb.AppendLine("料金: " + (problem == null ? "Claude のプランの利用枠から（API の従量課金は使いません）" : "—"));
                 sb.AppendLine("モデル: 日報を作るとき " + s.Model + "／「AIで直す」 " + s.FixModel);
+                if (ClaudeCli.TooOldFor56(ver) && (ClaudeCli.Older(s.Model) != null || ClaudeCli.Older(s.FixModel) != null))
+                    sb.AppendLine("　→ Opus 5.6・Sonnet 5.6 は Claude Code " + ClaudeCli.Need56 + " 以上が必要です（今は 5.5 で動きます）");
                 foreach (string n in ClaudeCli.StripEnv)
                 {
                     bool has = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(n)) ||
@@ -8507,7 +8617,6 @@ namespace WorkLog
     static class ImageAi
     {
         public class Item { public string Name, Value; public bool Ok; }
-        public static readonly string[] Models = { "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5" };
         public const string PrivacyUrl = "https://claude.ai/settings/data-privacy-controls";
 
         // 許可を覚えておくときの鍵（どれかが変わったら、もう一度確かめてもらう）
@@ -8540,7 +8649,7 @@ namespace WorkLog
             }
             bool envKey = ClaudeCli.StripEnv.Any(n => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(n)) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.User)));
             add("API キーの環境変数", true, envKey ? "あり（外して呼ぶので使わない）" : "なし");
-            add("モデル", Models.Contains(s.Model), s.Model + (Models.Contains(s.Model) ? "" : "（一覧にない名前）"));
+            add("モデル", ClaudeCli.Models.Contains(s.Model), s.Model + (ClaudeCli.Models.Contains(s.Model) ? "" : "（一覧にない名前）"));
             add("ツール", true, "使わせない（画像と文を渡して、返事の文だけを受け取る）");
             add("送る画像", true, "ブースト: 長い辺 " + Shots.BoostWidth + "・最大 " + Shots.BoostMax + " 枚／マニュアル作成: 長い辺 " + Shots.ManualAiWidth + "・最大 " + Shots.ManualAiMax + " 枚。送ったら消す（マニュアル作成の画像は残す）");
             add("伏せ字", true, "タイトルと読んだ文字は伏せる語を外す。画像の中は伏せられない。「タイトルを伏せるプロセス」「集計しないプロセス」はブーストで撮らない");
@@ -9445,6 +9554,39 @@ namespace WorkLog
             eq("デスクトップアプリ本体（ストア版の別名）", ClaudeCli.IsDesktopApp(@"C:\Users\a\AppData\Local\Microsoft\WindowsApps\Claude.exe").ToString(), "True");
             eq("単体の Claude Code", ClaudeCli.IsDesktopApp(@"C:\Users\a\.local\bin\claude.exe").ToString(), "False");
             eq("パスの版", ClaudeCli.PathVersion(@"C:\Users\a\AppData\Roaming\Claude\claude-code\2.1.30\0a1b2c\claude.exe").ToString(), "2.1.30");
+            // 5.6 のモデル（0.31.0）: 古い設定の読み替えは1回だけ・使えないときの見分け・代わりの 5.5
+            Func<string, string> models = t => { Settings x = Settings.FromText(t); return x.Model + " " + x.FixModel; };
+            eq("モデル: 古い設定は 5.6 に", models("Model=claude-sonnet-5-5\r\nFixModel=claude-opus-5-5\r\n"), "claude-sonnet-5-6 claude-opus-5-6");
+            eq("モデル: Haiku・ほかの名前はそのまま", models("Model=claude-haiku-5-5\nFixModel=claude-opus-4-8"), "claude-haiku-5-5 claude-opus-4-8");
+            eq("モデル: 選び直した 5.5 はそのまま", models("Model=claude-sonnet-5-5\nFixModel=claude-opus-5-5\nModelGen=56"), "claude-sonnet-5-5 claude-opus-5-5");
+            eq("モデル: 既定", models(""), "claude-haiku-5-5 claude-opus-5-6");
+            eq("モデル: 読み替えて保存", models(Settings.FromText("Model=claude-sonnet-5-5\nFixModel=claude-opus-5-5").ToText()), "claude-sonnet-5-6 claude-opus-5-6");
+            eq("モデル: 5.5 を選んで保存", models(new Settings { FixModel = "claude-opus-5-5" }.ToText()) + " " + Settings.ModelGenOf(new Settings().ToText()), "claude-haiku-5-5 claude-opus-5-5 56");
+            string oldIni = File.Exists(Settings.FilePath) ? Core.ReadText(Settings.FilePath) : null;
+            if (oldIni != null) File.Delete(Settings.FilePath);
+            Settings.SaveModelGen();
+            string madeIni = File.Exists(Settings.FilePath).ToString();
+            Core.WriteText(Settings.FilePath, "UserName=山田\r\nFixModel=claude-opus-5-5\r\n");
+            Settings.SaveModelGen();
+            string movedIni = Core.ReadText(Settings.FilePath);
+            Core.WriteText(Settings.FilePath, movedIni.Replace("FixModel=claude-opus-5-6", "FixModel=claude-opus-5-5"));   // あとで利用者が 5.5 に戻した
+            Settings.SaveModelGen();
+            eq("モデル: 起動時に1回だけ書き直す", madeIni + " " + models(movedIni) + " " + Settings.FromText(movedIni).UserName + " / " + models(Core.ReadText(Settings.FilePath)),
+                "False claude-haiku-5-5 claude-opus-5-6 山田 / claude-haiku-5-5 claude-opus-5-5");
+            if (oldIni != null) Core.WriteText(Settings.FilePath, oldIni); else File.Delete(Settings.FilePath);
+            eq("モデルが使えない: 見分け", string.Join(" | ", new[] {
+                "API Error: 400 Claude Code 2.1.340 does not support this model; version 2.1.354 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.",
+                "There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it.",
+                "Model claude-opus-5-6 is restricted by your organization's settings",
+                "Claude Opus is not available with the Claude Pro plan",
+                "In order to access this model, your organization or workspace must have data retention enabled" }.Select(x => ClaudeCli.ModelProblem(x) ?? "-")),
+                "Claude Code が古い | モデルがないか、使う権限がない | 組織の設定で使えない | プランで使えない | 組織のデータの保持の設定で使えない");
+            eq("モデルが使えない: ほかのエラー", string.Join(" ", new[] {
+                "Claude Code 2.1.285 or later is required for your organization", "Not logged in · Please run /login",
+                "You've hit your limit · resets 3pm", "API Error: 529 Overloaded", "", null }.Select(x => ClaudeCli.ModelProblem(x) ?? "-")), "- - - - - -");
+            eq("代わりのモデル", string.Join(" ", ClaudeCli.Models.Select(x => ClaudeCli.Older(x) ?? "-")), "- claude-sonnet-5-5 claude-opus-5-5 - -");
+            eq("5.6 に要る版", string.Join(" ", new[] { "2.1.340 (Claude Code)", "2.1.354 (Claude Code)", "2.2.0 (Claude Code)", "（確認できません）" }.Select(x => ClaudeCli.TooOldFor56(x))), "True False False False");
+            eq("5.6 の重み", Math.Round(Usage.Weight("claude-haiku-5-5,claude-opus-5-6"), 2).ToString(CultureInfo.InvariantCulture) + " " + Usage.Weight("claude-sonnet-5-6"), "1.67 1");
             string expect = Environment.GetEnvironmentVariable("WORKLOG_EXPECT_DESKTOP");
             if (!string.IsNullOrEmpty(expect)) eq("デスクトップアプリの中の Claude Code", ClaudeCli.FindDesktop(), expect);
             log.Append(ng == 0 ? "すべて期待どおり\r\n" : ng + " 件が期待と違う\r\n");
@@ -9659,6 +9801,7 @@ namespace WorkLog
             using (var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "WorkLogTrayShow" + Core.Suffix))
             {
                 if (!created) { showEvent.Set(); return 0; }
+                Settings.SaveModelGen();
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
